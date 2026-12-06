@@ -7,7 +7,12 @@ usage() {
 Usage: ${0##*/} [OPTIONS] [SESSION_NAME]
 
 Options:
-  -h, --help    Show this help message and exit
+  -h, --help                Show this help message and exit
+  -p, --preview-position P  Preview window position: down (default), up, right, left
+                            (or set TMUX_SWITCH_PREVIEW_POSITION)
+
+Keys:
+  ctrl-/        Toggle the preview window
 
 Description:
   - If SESSION_NAME is provided, switches to it (creates it if missing).
@@ -17,12 +22,97 @@ Description:
 EOF
 }
 
+# Internal: render the preview for a target (called by fzf).
+# TARGET is "NEW SESSION", "session" or "session:window_index".
+preview() {
+    local target="$1" sess="${1%%:*}" t
+    if [[ "$target" == "NEW SESSION" ]]; then
+        echo "Create a new tmux session."
+        return
+    fi
+    if [[ "$target" == *:* ]]; then
+        t="=$sess:${target#*:}"
+    else
+        t="=$sess:"
+    fi
+    tmux display-message -p -t "$t" \
+        "Session: #{session_name}  (#{session_windows} windows, #{?session_attached,attached,detached})
+Window:  #{window_index}: #{window_name}  (#{window_panes} panes)
+Pane:    #{pane_index}: #{?pane_title,#{pane_title},-}  (#{pane_current_command})
+Path:    #{pane_current_path}
+"
+    echo "----------------------------------------"
+    tmux capture-pane -ep -t "$t"
+}
+
+
+# Internal: print the session/window tree filtered by QUERY ($1).
+# Each line is "TARGET<TAB>DISPLAY"; only DISPLAY is shown, TARGET is what we act on.
+# A session row is kept whenever it or any of its windows match, so the tree
+# structure survives filtering. All words of the query must match (substring,
+# case-insensitive) against "session window".
+list_tree() {
+    local query="${1,,}" current="" words=() w
+    read -r -a words <<< "$query"
+    [[ -n "$TMUX" ]] && current=$(tmux display-message -p "#{session_name}")
+
+    local green=$'\033[1;32m' dim=$'\033[2m' reset=$'\033[0m'
+    local name nwin attached info wlines last i widx wname wpanes wactive branch mark
+    local sess_match win_match hay out wrows
+
+    printf 'NEW SESSION\tNEW SESSION\n'
+    while IFS=$'\t' read -r name nwin attached; do
+        [[ -z "$name" ]] && continue
+        sess_match=1; hay="${name,,}"
+        for w in "${words[@]}"; do [[ "$hay" == *"$w"* ]] || sess_match=0; done
+
+        mapfile -t wlines < <(tmux list-windows -t "=$name" \
+            -F "#{window_index}"$'\t'"#{window_name}"$'\t'"#{window_panes}"$'\t'"#{window_active}")
+        # Keep only matching windows (all of them if the session itself matches)
+        local keep=()
+        for i in "${!wlines[@]}"; do
+            IFS=$'\t' read -r widx wname wpanes wactive <<< "${wlines[$i]}"
+            win_match=1; hay="${name,,} ${wname,,}"
+            for w in "${words[@]}"; do [[ "$hay" == *"$w"* ]] || win_match=0; done
+            (( sess_match || win_match )) && keep+=("${wlines[$i]}")
+        done
+        (( sess_match || ${#keep[@]} > 0 )) || continue
+
+        info="($nwin windows$([[ "$attached" -eq 0 ]] && echo " - detached"))"
+        if [[ "$name" == "$current" ]]; then
+            printf '%s\t%s\n' "$name" "${green}${name}  ${info} * current${reset}"
+        else
+            printf '%s\t%s\n' "$name" "${name}  ${dim}${info}${reset}"
+        fi
+        last=$(( ${#keep[@]} - 1 ))
+        for i in "${!keep[@]}"; do
+            IFS=$'\t' read -r widx wname wpanes wactive <<< "${keep[$i]}"
+            branch="├─"; (( i == last )) && branch="└─"
+            mark=""; [[ "$wactive" == 1 ]] && mark=" *"
+            printf '%s\t%s\n' "$name:$widx" "  ${branch} ${widx}: ${wname} (${wpanes} panes)${mark}"
+        done
+    done < <(tmux list-sessions -F "#{session_name}"$'\t'"#{session_windows}"$'\t'"#{session_attached}" 2>/dev/null)
+}
+
 # --- Initialization & Checks ---
 
-if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    usage
-    exit 0
-fi
+preview_pos="${TMUX_SWITCH_PREVIEW_POSITION:-down}"
+
+while [[ "$1" == -* ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --preview) preview "$2"; exit 0 ;;
+        --list) list_tree "$2"; exit 0 ;;
+        -p|--preview-position) preview_pos="$2"; shift 2 ;;
+        --preview-position=*) preview_pos="${1#*=}"; shift ;;
+        *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+    esac
+done
+
+case "$preview_pos" in
+    up|down|left|right) ;;
+    *) echo "Invalid preview position: $preview_pos" >&2; exit 1 ;;
+esac
 
 if ! command -v tmux &> /dev/null || ! command -v fzf &> /dev/null; then
     echo "Error: tmux and fzf must be installed."
@@ -40,14 +130,21 @@ if [[ -n "$1" ]]; then
     exit 0
 fi
 
-# 2. Get the session list
-sessions=$(tmux list-sessions -F "#{session_name}" 2>/dev/null)
-
-# 3. Selection Logic
-if [[ -z "$sessions" ]]; then
+# 2. Build the tree and select. fzf's own filtering is disabled; typing
+#    re-runs list_tree so the session/window tree is kept while filtering.
+tree=$(list_tree "")
+if [[ "$(wc -l <<< "$tree")" -le 1 ]]; then
     choice="NEW SESSION"
 else
-    choice=$(printf "NEW SESSION\n%s" "$sessions" | fzf --height 40% --reverse --header="Select or Create Session")
+    self=$(realpath "${BASH_SOURCE[0]}")
+    choice=$(printf '%s\n' "$tree" | fzf --reverse --disabled \
+        --header="Type to filter (tree is kept)  |  ctrl-/ toggles preview" \
+        --delimiter=$'\t' --with-nth=2.. --ansi \
+        --preview "\"$self\" --preview {1}" \
+        --preview-window="$preview_pos,60%,border" \
+        --bind "change:reload(\"$self\" --list {q})+pos(2)" \
+        --bind 'ctrl-/:toggle-preview')
+    choice="${choice%%$'\t'*}"
 fi
 
 # Exit if fzf was cancelled
@@ -66,10 +163,12 @@ if [[ "$choice" == "NEW SESSION" ]]; then
         tmux switch-client -t "$new_name"
     fi
 else
-    # Standard switch/attach
+    session="${choice%%:*}"
+    # A window row: select that window first, then go to its session
+    [[ "$choice" == *:* ]] && tmux select-window -t "=$session:${choice#*:}"
     if [[ -z "$TMUX" ]]; then
-        tmux attach-session -t "$choice"
+        tmux attach-session -t "=$session"
     else
-        tmux switch-client -t "$choice"
+        tmux switch-client -t "=$session"
     fi
 fi
