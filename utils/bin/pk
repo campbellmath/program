@@ -16,6 +16,7 @@ Arguments:
 Options:
   -a, --all         List processes of all users (default: only \$USER)
   -s, --signal SIG  Send SIG instead of the TERM->KILL default (e.g. HUP, INT, 9)
+  -S, --sort MODE   Sort by: cpu, mem, disk, or none (default: none)
   -h, --help        Show this help message.
 
 Keys (inside fzf):
@@ -23,40 +24,126 @@ Keys (inside fzf):
   ENTER             TERM, then KILL survivors (or -s SIG)
   CTRL-T            SIGTERM only             CTRL-K   SIGKILL (kill -9)
   CTRL-H            SIGHUP (reload config)   CTRL-R   Refresh list
-  CTRL-V            Toggle process tree (forest) view
+  CTRL-S            Cycle sort (none -> cpu -> mem -> disk)
+  ALT-C / M / D     Sort directly by CPU / MEM / DISK
+  CTRL-V            Toggle process tree (forest) view (resets sort)
   ${PREVIEW_KEYS_HELP}
 
 Environment:
   PK_GRACE          Seconds to wait before escalating TERM to KILL (default 2)
+  PK_SAMPLE         Seconds to sample /proc for live CPU% and DISK/s (default 0.5)
 
 Examples:
   ${0##*/}                 # Pick from your processes, TERM then KILL
   ${0##*/} chrome          # Start pre-filtered for 'chrome'
+  ${0##*/} -S mem          # Sort by memory usage (RSS) descending
+  ${0##*/} -S cpu -a       # All users' processes sorted by live CPU%
+  ${0##*/} -S disk         # Sort by live disk I/O (read+write bytes/s)
   ${0##*/} -s HUP nginx    # Send SIGHUP to the selected nginx processes
-  ${0##*/} -a python       # Include other users' processes
   PK_GRACE=5 ${0##*/}      # Give processes 5s to exit before SIGKILL
 EOF
 }
 
 # --- Internal: print the process list (called by fzf on reload) ---
-# Hides pk itself and everything it spawned (fzf, ps, this list call).
+# Columns: USER PID PPID START STAT CPU% MEM% RSS DISK/s COMMAND (PID stays field 2).
+# CPU% and DISK/s are *current* rates, measured by sampling /proc twice
+# PK_SAMPLE seconds apart (like top/iotop); ps's own %CPU is a lifetime average.
+# Sorted by $PK_STATE/sort (none|cpu|mem|disk). Hides pk itself and everything
+# it spawned (fzf, ps, this list call).
+sample_proc() {
+    # "C pid cpu_ticks": strip "(comm)" first, since it may contain spaces
+    sed -E 's/^([0-9]+) \(.*\) /\1 /' /proc/[0-9]*/stat 2>/dev/null |
+        awk '{ print "C", $1, $13 + $14 }'
+    # "I pid bytes": storage read+write; only readable for your own processes
+    grep -H -E '^(read|write)_bytes' /proc/[0-9]*/io 2>/dev/null |
+        awk -F'[/: ]+' '{ b[$3] += $6 } END { for (p in b) print "I", p, b[p] }'
+}
+
 list_procs() {
-    local users=(-u "$USER") forest=()
+    local users=(-u "$USER") forest=() mode interval="${PK_SAMPLE:-0.5}"
+    mode=$(cat "$PK_STATE/sort" 2>/dev/null)
     [[ "$PK_ALL" == 1 ]] && users=(-e)
-    [[ -f "$PK_STATE/forest" ]] && forest=(--forest)
-    ps "${users[@]}" "${forest[@]}" -o user=,pid=,ppid=,stime=,stat=,pcpu=,pmem=,args= |
-        awk -v root="${PK_PID:-$$}" -v self="$$" '
-            NR == FNR { parent[$1] = $2; next }       # 1st input: pid ppid table
-            {
-                # skip pk itself and all of its descendants
-                hide = ($2 == root || $2 == self)
-                p = $3
-                for (n = 0; !hide && p != "" && p > 1 && n < 64; n++) {
-                    if (p == root || p == self) hide = 1
-                    p = parent[p]
-                }
-                if (!hide) print
-            }' <(ps -eo pid=,ppid=) -
+    [[ -f "$PK_STATE/forest" && "${mode:-none}" == none ]] && forest=(--forest)
+
+    local s1 s2 t1 t2
+    t1=$EPOCHREALTIME; s1=$(sample_proc)
+    sleep "$interval"
+    t2=$EPOCHREALTIME; s2=$(sample_proc)
+
+    {
+        ps -eo pid=,ppid= | sed 's/^/T /'
+        sed 's/^/A /' <<< "$s1"
+        sed 's/^/B /' <<< "$s2"
+        ps "${users[@]}" "${forest[@]}" -o user=,pid=,ppid=,stime=,stat=,pmem=,rss=,args= | sed 's/^/P /'
+    } | awk -v root="${PK_PID:-$$}" -v self="$$" -v mode="${mode:-none}" \
+            -v t1="$t1" -v t2="$t2" -v hz="$(getconf CLK_TCK)" '
+        BEGIN { dt = t2 - t1; if (dt <= 0) dt = 0.5 }
+        function human(b,   u, i) {
+            split("B K M G T", u, " ")
+            for (i = 1; b >= 1024 && i < 5; i++) b /= 1024
+            return (i == 1) ? sprintf("%d%s", b, u[i]) : sprintf("%.1f%s", b, u[i])
+        }
+        $1 == "T" { parent[$2] = $3; next }
+        $1 == "A" && $2 == "C" { c1[$3] = $4; next }
+        $1 == "A" && $2 == "I" { i1[$3] = $4; next }
+        $1 == "B" && $2 == "C" { c2[$3] = $4; next }
+        $1 == "B" && $2 == "I" { i2[$3] = $4; next }
+        $1 == "P" {
+            pid = $3
+            # skip pk itself and all of its descendants
+            hide = (pid == root || pid == self)
+            p = $4
+            for (n = 0; !hide && p != "" && p > 1 && n < 64; n++) {
+                if (p == root || p == self) hide = 1
+                p = parent[p]
+            }
+            if (hide) next
+
+            cpu = (pid in c1 && pid in c2) ? (c2[pid] - c1[pid]) * 100 / hz / dt : 0
+            if (pid in i1 && pid in i2) { io = (i2[pid] - i1[pid]) / dt; ios = human(io) "/s" }
+            else { io = -1; ios = "-" }
+            rss = $8 * 1024
+
+            # args = everything after the 8th field (keeps --forest indentation)
+            line = $0
+            for (k = 1; k <= 8; k++) sub(/^[ \t]*[^ \t]+/, "", line)
+            sub(/^ /, "", line)
+
+            key = (mode == "cpu") ? cpu : (mode == "mem") ? rss : (mode == "disk") ? io : -NR
+            printf "%s\t%-9s %7s %7s %5s %-5s %5.1f %5.1f %7s %9s %s\n", \
+                key, $2, pid, $4, $5, $6, cpu, $7, human(rss), ios, line
+        }' | sort -t $'\t' -k1,1gr | cut -f2-
+}
+
+# Header line shown above the list (fzf --header-lines=1)
+list_with_header() {
+    printf '%-9s %7s %7s %5s %-5s %5s %5s %7s %9s %s\n' \
+        USER PID PPID START STAT CPU% MEM% RSS DISK/s COMMAND
+    list_procs
+}
+
+SORT_MODES=(none cpu mem disk)
+
+# Internal: fzf actions to apply a sort mode (prompt shows the active sort)
+sort_actions() {
+    local mode="$1" label
+    case "$mode" in
+        cpu) label="CPU↓" ;; mem) label="MEM↓" ;; disk) label="DISK↓" ;; *) label="" ;;
+    esac
+    echo "$mode" > "$PK_STATE/sort"
+    echo "change-prompt(${label:+[$label] }> )+reload(\"$SELF\" --list)+first"
+}
+
+cycle_sort() {
+    local cur i
+    cur=$(cat "$PK_STATE/sort" 2>/dev/null)
+    for i in "${!SORT_MODES[@]}"; do
+        if [[ "${SORT_MODES[$i]}" == "${cur:-none}" ]]; then
+            sort_actions "${SORT_MODES[$(( (i + 1) % ${#SORT_MODES[@]} ))]}"
+            return
+        fi
+    done
+    sort_actions cpu
 }
 
 preview_proc() {
@@ -68,6 +155,16 @@ preview_proc() {
     ps -p "$pid" -o pid,ppid,user,stat,pcpu,pmem,rss,nlwp,etime,lstart
     echo
     ps -p "$pid" -o args= -ww
+    if [[ -r "/proc/$pid/io" ]]; then
+        awk '/^(read|write)_bytes/ {
+                 v = $2; u = "B"
+                 if (v >= 1073741824) { v /= 1073741824; u = "G" }
+                 else if (v >= 1048576) { v /= 1048576; u = "M" }
+                 else if (v >= 1024) { v /= 1024; u = "K" }
+                 printf "%s%s %.1f%s", (n++ ? "  " : "Disk total  "), $1, v, u
+             }
+             END { if (n) print "" }' "/proc/$pid/io"
+    fi
     local kids
     kids=$(ps --ppid "$pid" -o pid=,pcpu=,pmem=,args= 2>/dev/null)
     if [[ -n "$kids" ]]; then
@@ -76,20 +173,30 @@ preview_proc() {
 }
 
 # --- Argument parsing ---
-signal=""
+signal="" sort_mode=none
 export PK_ALL=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
-        --list) list_procs; exit 0 ;;
+        --list) list_with_header; exit 0 ;;
         --preview) preview_proc "$2"; exit 0 ;;
+        --cycle-sort) cycle_sort; exit 0 ;;
+        --set-sort) sort_actions "$2"; exit 0 ;;
         --toggle-forest)
+            # Tree view only makes sense unsorted, so it resets the sort
             if [[ -f "$PK_STATE/forest" ]]; then rm -f "$PK_STATE/forest"; else touch "$PK_STATE/forest"; fi
+            sort_actions none
             exit 0 ;;
         -a|--all) PK_ALL=1; shift ;;
         -s|--signal)
             [[ -z "$2" ]] && { echo "Error: $1 needs a signal name" >&2; exit 1; }
             signal="${2#SIG}"; shift 2 ;;
+        -S|--sort)
+            case "$2" in
+                cpu|mem|disk|none) sort_mode="$2" ;;
+                *) echo "Error: --sort must be cpu, mem, disk or none" >&2; exit 1 ;;
+            esac
+            shift 2 ;;
         --) shift; break ;;
         -*) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
         *) break ;;
@@ -106,18 +213,33 @@ fi
 PK_STATE=$(mktemp -d "${TMPDIR:-/tmp}/pk.XXXXXX")
 export PK_STATE PK_PID=$$
 trap 'rm -rf "$PK_STATE"' EXIT
+echo "$sort_mode" > "$PK_STATE/sort"
+
+case "$sort_mode" in
+    cpu)  init_prompt="[CPU↓] > " ;;
+    mem)  init_prompt="[MEM↓] > " ;;
+    disk) init_prompt="[DISK↓] > " ;;
+    *)    init_prompt="> " ;;
+esac
 
 # --- Selection ---
-out=$(list_procs | fzf \
+out=$(list_with_header | fzf \
     --multi \
+    --no-sort \
+    --header-lines=1 \
+    --prompt="$init_prompt" \
     --query="$filter" \
-    --header="TAB: select | CTRL-A: all | ENTER: ${signal:-TERM→KILL} | CTRL-T/K/H: TERM/KILL/HUP | CTRL-R: refresh | CTRL-V: tree" \
+    --header="TAB: select | CTRL-A: all | ENTER: ${signal:-TERM→KILL} | CTRL-T/K/H: TERM/KILL/HUP | CTRL-S: sort (ALT-C/M/D) | CTRL-R: refresh | CTRL-V: tree" \
     --layout=reverse \
     --info=inline \
     --expect=ctrl-t,ctrl-k,ctrl-h \
     --bind "ctrl-a:select-all" \
     --bind "ctrl-r:reload(\"$SELF\" --list)" \
-    --bind "ctrl-v:execute-silent(\"$SELF\" --toggle-forest)+reload(\"$SELF\" --list)" \
+    --bind "ctrl-s:transform(\"$SELF\" --cycle-sort)" \
+    --bind "alt-c:transform(\"$SELF\" --set-sort cpu)" \
+    --bind "alt-m:transform(\"$SELF\" --set-sort mem)" \
+    --bind "alt-d:transform(\"$SELF\" --set-sort disk)" \
+    --bind "ctrl-v:transform(\"$SELF\" --toggle-forest)" \
     --preview "\"$SELF\" --preview {2}" \
     --preview-window 'down,12,border-top' \
     "${FZF_PREVIEW_BINDS[@]}")
