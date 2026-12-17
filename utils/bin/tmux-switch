@@ -46,52 +46,105 @@ Path:    #{pane_current_path}
 }
 
 
+# Internal: take one snapshot of all sessions/windows with a single tmux call.
+# Line 1 is the current session name (empty outside tmux), then one line per
+# window: session, session_windows, session_attached, index, name, panes, active.
+snapshot() {
+    local current=""
+    [[ -n "$TMUX" ]] && current=$(tmux display-message -p "#{session_name}")
+    printf '%s\n' "$current"
+    tmux list-windows -a -F "#{session_name}"$'\t'"#{session_windows}"$'\t'"#{session_attached}"$'\t'"#{window_index}"$'\t'"#{window_name}"$'\t'"#{window_panes}"$'\t'"#{window_active}" 2>/dev/null
+}
+
 # Internal: print the session/window tree filtered by QUERY ($1).
 # Each line is "TARGET<TAB>DISPLAY"; only DISPLAY is shown, TARGET is what we act on.
-# A session row is kept whenever it or any of its windows match, so the tree
-# structure survives filtering. All words of the query must match (substring,
-# case-insensitive) against "session window".
+# Matching is done by fzf itself (`fzf --filter`), so it behaves exactly like
+# normal fzf typing (fuzzy, smart-case, extended syntax). Sessions are matched
+# on "session", windows on "session window". A session row is kept whenever it
+# or any of its windows match, so the tree structure survives filtering.
+# The 1-based line of the best match is written as "pos(N)" to
+# $TMUX_SWITCH_POSFILE so fzf can move the cursor onto it after each reload.
+# Data comes from the snapshot in $TMUX_SWITCH_CACHE (taken once when the
+# picker opens), so typing never queries tmux.
 list_tree() {
-    local query="${1,,}" current="" words=() w
-    read -r -a words <<< "$query"
-    [[ -n "$TMUX" ]] && current=$(tmux display-message -p "#{session_name}")
+    local query="$1" current=""
 
     local green=$'\033[1;32m' dim=$'\033[2m' reset=$'\033[0m'
-    local name nwin attached info wlines last i widx wname wpanes wactive branch mark
-    local sess_match win_match hay out wrows
+    local name nwin attached widx wname wpanes wactive
 
-    printf 'NEW SESSION\tNEW SESSION\n'
-    while IFS=$'\t' read -r name nwin attached; do
-        [[ -z "$name" ]] && continue
-        sess_match=1; hay="${name,,}"
-        for w in "${words[@]}"; do [[ "$hay" == *"$w"* ]] || sess_match=0; done
-
-        mapfile -t wlines < <(tmux list-windows -t "=$name" \
-            -F "#{window_index}"$'\t'"#{window_name}"$'\t'"#{window_panes}"$'\t'"#{window_active}")
-        # Keep only matching windows (all of them if the session itself matches)
-        local keep=()
-        for i in "${!wlines[@]}"; do
-            IFS=$'\t' read -r widx wname wpanes wactive <<< "${wlines[$i]}"
-            win_match=1; hay="${name,,} ${wname,,}"
-            for w in "${words[@]}"; do [[ "$hay" == *"$w"* ]] || win_match=0; done
-            (( sess_match || win_match )) && keep+=("${wlines[$i]}")
+    # --- Collect all rows ---
+    # kind: n = new session, s = session, w = window; owner = session row index
+    local -a kind=() target=() hay=() owner=() sinfo=() winfo=()
+    kind+=(n); target+=("NEW SESSION"); hay+=("NEW SESSION"); owner+=(0); sinfo+=(""); winfo+=("")
+    local sidx=-1 prev=""
+    {
+        IFS= read -r current
+        while IFS=$'\t' read -r name nwin attached widx wname wpanes wactive; do
+            [[ -z "$name" ]] && continue
+            if [[ "$name" != "$prev" ]]; then
+                prev="$name"; sidx=${#kind[@]}
+                kind+=(s); target+=("$name"); hay+=("$name"); owner+=("$sidx")
+                sinfo+=("$nwin"$'\t'"$attached"); winfo+=("")
+            fi
+            kind+=(w); target+=("$name:$widx"); hay+=("$name $wname"); owner+=("$sidx")
+            sinfo+=(""); winfo+=("$widx"$'\t'"$wname"$'\t'"$wpanes"$'\t'"$wactive")
         done
-        (( sess_match || ${#keep[@]} > 0 )) || continue
+    } < <(if [[ -r "$TMUX_SWITCH_CACHE" ]]; then cat "$TMUX_SWITCH_CACHE"; else snapshot; fi)
 
-        info="($nwin windows$([[ "$attached" -eq 0 ]] && echo " - detached"))"
-        if [[ "$name" == "$current" ]]; then
-            printf '%s\t%s\n' "$name" "${green}${name}  ${info} * current${reset}"
-        else
-            printf '%s\t%s\n' "$name" "${name}  ${dim}${info}${reset}"
-        fi
-        last=$(( ${#keep[@]} - 1 ))
-        for i in "${!keep[@]}"; do
-            IFS=$'\t' read -r widx wname wpanes wactive <<< "${keep[$i]}"
-            branch="├─"; (( i == last )) && branch="└─"
-            mark=""; [[ "$wactive" == 1 ]] && mark=" *"
-            printf '%s\t%s\n' "$name:$widx" "  ${branch} ${widx}: ${wname} (${wpanes} panes)${mark}"
-        done
-    done < <(tmux list-sessions -F "#{session_name}"$'\t'"#{session_windows}"$'\t'"#{session_attached}" 2>/dev/null)
+    # --- Match with fzf (ranked best first) ---
+    local -A matched=() sess_has=()
+    local best=-1 i
+    if [[ -n "${query// /}" ]]; then
+        while IFS=$'\t' read -r i _; do
+            [[ -z "$i" ]] && continue
+            (( best < 0 )) && best=$i
+            matched[$i]=1
+            sess_has[${owner[$i]}]=1
+        done < <(for i in "${!hay[@]}"; do printf '%s\t%s\n' "$i" "${hay[$i]}"; done |
+                 FZF_DEFAULT_OPTS= fzf --filter="$query" --delimiter=$'\t' --nth=2..)
+    else
+        for i in "${!hay[@]}"; do matched[$i]=1; sess_has[${owner[$i]}]=1; done
+    fi
+
+    # --- Emit the (filtered) tree ---
+    local line=0 pos=1 s keep_win info branch mark j
+    for i in "${!kind[@]}"; do
+        case "${kind[$i]}" in
+            n)
+                # Always shown so a new session can be created from any query
+                line=$((line + 1)); (( i == best )) && pos=$line
+                printf 'NEW SESSION\tNEW SESSION\n'
+                ;;
+            s)
+                [[ -n "${matched[$i]}" || -n "${sess_has[$i]}" ]] || continue
+                line=$((line + 1)); (( i == best )) && pos=$line
+                name="${target[$i]}"
+                IFS=$'\t' read -r nwin attached <<< "${sinfo[$i]}"
+                info="($nwin windows"; [[ "$attached" -eq 0 ]] && info+=" - detached"; info+=")"
+                if [[ "$name" == "$current" ]]; then
+                    printf '%s\t%s\n' "$name" "${green}${name}  ${info} * current${reset}"
+                else
+                    printf '%s\t%s\n' "$name" "${name}  ${dim}${info}${reset}"
+                fi
+                ;;
+            w)
+                s=${owner[$i]}
+                # Keep a window if it matches, or (all windows) if its session matches
+                [[ -n "${matched[$i]}" || -n "${matched[$s]}" ]] || continue
+                # Is this the last kept window of its session?
+                branch="└─"
+                for (( j = i + 1; j < ${#kind[@]} && owner[j] == s; j++ )); do
+                    if [[ -n "${matched[$j]}" || -n "${matched[$s]}" ]]; then branch="├─"; break; fi
+                done
+                line=$((line + 1)); (( i == best )) && pos=$line
+                IFS=$'\t' read -r widx wname wpanes wactive <<< "${winfo[$i]}"
+                mark=""; [[ "$wactive" == 1 ]] && mark=" *"
+                printf '%s\t%s\n' "${target[$i]}" "  ${branch} ${widx}: ${wname} (${wpanes} panes)${mark}"
+                ;;
+        esac
+    done
+
+    [[ -n "$TMUX_SWITCH_POSFILE" ]] && printf 'pos(%d)\n' "$pos" > "$TMUX_SWITCH_POSFILE"
 }
 
 # --- Initialization & Checks ---
@@ -103,6 +156,7 @@ while [[ "$1" == -* ]]; do
         -h|--help) usage; exit 0 ;;
         --preview) preview "$2"; exit 0 ;;
         --list) list_tree "$2"; exit 0 ;;
+        --snapshot) snapshot > "$TMUX_SWITCH_CACHE"; exit 0 ;;
         -p|--preview-position) preview_pos="$2"; shift 2 ;;
         --preview-position=*) preview_pos="${1#*=}"; shift ;;
         *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
@@ -132,18 +186,31 @@ fi
 
 # 2. Build the tree and select. fzf's own filtering is disabled; typing
 #    re-runs list_tree so the session/window tree is kept while filtering.
+#    After every (re)load the cursor is moved to the best fzf match.
+#    tmux is queried once here; reloads read the cached snapshot.
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/tmux-switch.XXXXXX")
+export TMUX_SWITCH_POSFILE="$tmpdir/pos" TMUX_SWITCH_CACHE="$tmpdir/cache"
+trap 'rm -rf "$tmpdir"' EXIT
+snapshot > "$TMUX_SWITCH_CACHE"
+
+query=""
 tree=$(list_tree "")
 if [[ "$(wc -l <<< "$tree")" -le 1 ]]; then
     choice="NEW SESSION"
 else
     self=$(realpath "${BASH_SOURCE[0]}")
-    choice=$(printf '%s\n' "$tree" | fzf --reverse --disabled \
+    result=$(printf '%s\n' "$tree" | fzf --reverse --disabled --print-query \
         --header="Type to filter (tree is kept)  |  ctrl-/ toggles preview" \
         --delimiter=$'\t' --with-nth=2.. --ansi \
         --preview "\"$self\" --preview {1}" \
         --preview-window="$preview_pos,60%,border" \
-        --bind "change:reload(\"$self\" --list {q})+pos(2)" \
+        --bind "change:reload(\"$self\" --list {q})" \
+        --bind "load:transform(cat \"\$TMUX_SWITCH_POSFILE\")" \
         --bind 'ctrl-/:toggle-preview')
+    # --print-query: line 1 is the query, line 2 the selection
+    query="${result%%$'\n'*}"
+    choice=""
+    [[ "$result" == *$'\n'* ]] && choice="${result#*$'\n'}"
     choice="${choice%%$'\t'*}"
 fi
 
@@ -152,7 +219,8 @@ fi
 
 # 4. Action Execution
 if [[ "$choice" == "NEW SESSION" ]]; then
-    read -p "Enter new session name: " new_name
+    # Pre-fill with what was typed in fzf
+    read -e -i "$query" -p "Enter new session name: " new_name
     # Default name if empty
     [[ -z "$new_name" ]] && new_name="session_$(date +%H%M%S)"
 
