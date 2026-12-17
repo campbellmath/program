@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# shellcheck source=_fzf-common.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/_fzf-common.sh"
+P4DIFF="$(dirname "$SELF")/p4diff"
+STATUSES=(pending shelved submitted)
+
+usage() {
+    local me="${0##*/}"
+    cat <<EOF
+Usage: $me [OPTIONS] [USER] [MAX]
+Browse Perforce changelists with fzf and diff / open them without leaving fzf.
+
+Arguments:
+  USER               Perforce user (default: \$USER = $USER)
+  MAX                Number of changes to list (default: 20)
+
+Options:
+  -s, --status S     pending (default), shelved or submitted
+  -u, --user USER    Same as the USER argument
+  -m, --max N        Same as the MAX argument
+  -a, --all          Changes from all users
+  -h, --help         Show this help message.
+
+Keys (inside fzf):
+  ENTER    Diff the change: opened files (pending), shelf if nothing is
+           opened, or the submitted diff
+  CTRL-S   Diff shelved files vs depot          (p4diff -S CL)
+  CTRL-W   Diff workspace vs shelved files      (p4diff -c CL -S)
+  CTRL-O   Open the change's files in \$EDITOR (${EDITOR_CMD[*]})
+  CTRL-T   Cycle status: pending -> shelved -> submitted
+  CTRL-R   Refresh the list
+  CTRL-Y   Print the change number and exit (for scripts / \$(...))
+  ${PREVIEW_KEYS_HELP}
+
+Examples:
+  $me                        # Your 20 most recent pending changes
+  $me wenchi 50              # wenchi's 50 most recent pending changes
+  $me -s submitted           # Your submitted changes
+  $me -s shelved -a -m 100   # Last 100 shelved changes from everyone
+  p4describe() { p4 describe -s "\$($me -s submitted)"; }   # Use from scripts
+EOF
+}
+
+state() { cat "$P4C_STATE/status"; }
+
+# --- Internal subcommands (called by fzf) ---
+list_changes() {
+    local args=(-s "$(state)" -m "$P4C_MAX")
+    [[ "$P4C_ALL" != 1 ]] && args+=(-u "$P4C_USER")
+    p4 changes "${args[@]}" 2>&1
+}
+
+preview_change() {
+    local cl="$1"
+    p4 describe -s "$cl"
+    if [[ "$(state)" != submitted ]]; then
+        echo
+        echo "=== Shelved Files ==="
+        p4 describe -Ss "$cl" 2>/dev/null | grep '^\.\.\.' || echo "(none)"
+    fi
+}
+
+cycle_status() {
+    local cur i next
+    cur=$(state)
+    for i in "${!STATUSES[@]}"; do
+        [[ "${STATUSES[$i]}" == "$cur" ]] && next="${STATUSES[$(( (i + 1) % ${#STATUSES[@]} ))]}"
+    done
+    echo "${next:-pending}" > "$P4C_STATE/status"
+    echo "change-prompt(${next:-pending}> )+reload(\"$SELF\" --list)+first"
+}
+
+# Default diff for ENTER
+diff_change() {
+    local cl="$1" status
+    status=$(p4 -ztag -F %Status% change -o "$cl" 2>/dev/null)
+    if [[ "$status" == pending ]] && [[ -z "$(p4 opened -c "$cl" 2>/dev/null)" ]]; then
+        "$P4DIFF" -S "$cl"
+    else
+        "$P4DIFF" -c "$cl"
+    fi
+}
+
+# Open the change's files in the editor (opened + shelved, or submitted files)
+open_change() {
+    local cl="$1" files=()
+    mapfile -t files < <(
+        {
+            p4 -ztag -F %depotFile% opened -c "$cl" 2>/dev/null
+            p4 describe -s "$cl" 2>/dev/null
+            p4 describe -S -s "$cl" 2>/dev/null
+        } | sed -n -e 's|^\.\.\. \(//.*\)#[^ ]* [a-z/]*$|\1|p' -e '\|^//|p' | sort -u |
+            p4 -x - -ztag -F %path% where 2>/dev/null | sort -u |
+            while IFS= read -r f; do [[ -f "$f" ]] && printf '%s\n' "$f"; done
+    )
+    if (( ${#files[@]} == 0 )); then
+        echo "No files of change $cl exist in this workspace."
+        read -rsn1 -p "Press any key..."
+        return
+    fi
+    "${EDITOR_CMD[@]}" "${files[@]}"
+}
+
+summary() {
+    local cl="$1"
+    p4 describe -s "$cl"
+    echo "==============================================" >&2
+    echo -e "Selected changelist: \033[31m$cl\033[0m" >&2
+    echo -e "  \033[32m\$ p4diff -c \033[31m$cl\033[0m         \033[90m# diff opened files / submitted change\033[0m" >&2
+    echo -e "  \033[32m\$ p4diff -S \033[31m$cl\033[0m         \033[90m# diff shelved files\033[0m" >&2
+    echo -e "  \033[32m\$ p4diff -c \033[31m$cl\033[0m\033[32m -S\033[0m      \033[90m# diff workspace vs shelved\033[0m" >&2
+    echo "==============================================" >&2
+}
+
+# --- Argument parsing ---
+case "$1" in
+    --list)    list_changes; exit 0 ;;
+    --preview) preview_change "$2"; exit 0 ;;
+    --cycle)   cycle_status; exit 0 ;;
+    --diff)    diff_change "$2"; exit 0 ;;
+    --open)    open_change "$2"; exit 0 ;;
+esac
+
+status=pending user="" max="" all=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        -s|--status) status="$2"; shift 2 ;;
+        -u|--user) user="$2"; shift 2 ;;
+        -m|--max) max="$2"; shift 2 ;;
+        -a|--all) all=1; shift ;;
+        -*) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+        *)
+            if [[ -z "$user" && ! "$1" =~ ^[0-9]+$ ]]; then user="$1"
+            elif [[ -z "$max" && "$1" =~ ^[0-9]+$ ]]; then max="$1"
+            else echo "Unexpected argument: $1" >&2; usage >&2; exit 1
+            fi
+            shift ;;
+    esac
+done
+
+case "$status" in
+    pending|shelved|submitted) ;;
+    *) echo "Error: status must be pending, shelved or submitted (got '$status')." >&2; exit 1 ;;
+esac
+[[ -n "$max" && ! "$max" =~ ^[0-9]+$ ]] && { echo "Error: MAX must be a number." >&2; exit 1; }
+
+need p4 fzf
+
+P4C_STATE=$(mktemp -d "${TMPDIR:-/tmp}/p4changes.XXXXXX")
+trap 'rm -rf "$P4C_STATE"' EXIT
+echo "$status" > "$P4C_STATE/status"
+export P4C_STATE P4C_USER="${user:-$USER}" P4C_MAX="${max:-20}" P4C_ALL="$all"
+
+who="$P4C_USER"; (( all )) && who="all users"
+echo "Fetching last $P4C_MAX $status changes for $who..." >&2
+
+selected=$(list_changes | fzf \
+    --prompt "$status> " \
+    --header "User: $who | ENTER: diff | CTRL-S: shelf | CTRL-W: ws vs shelf | CTRL-O: open | CTRL-T: status | CTRL-Y: print CL" \
+    --info=inline \
+    --no-sort \
+    --bind "enter:execute(\"$SELF\" --diff {2})" \
+    --bind "ctrl-s:execute(\"$P4DIFF\" -S {2})" \
+    --bind "ctrl-w:execute(\"$P4DIFF\" -c {2} -S)" \
+    --bind "ctrl-o:execute(\"$SELF\" --open {2})" \
+    --bind "ctrl-t:transform(\"$SELF\" --cycle)" \
+    --bind "ctrl-r:reload(\"$SELF\" --list)" \
+    --bind "ctrl-y:accept" \
+    --preview "\"$SELF\" --preview {2}" \
+    --preview-window 'up,80%,border-left' \
+    "${FZF_PREVIEW_BINDS[@]}")
+
+if [[ -n "$selected" ]]; then
+    cl=$(awk '{print $2}' <<< "$selected")
+    summary "$cl" >&2
+    echo "$cl"
+fi

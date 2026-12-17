@@ -1,66 +1,121 @@
 #!/usr/bin/env bash
+# shellcheck source=_fzf-common.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/_fzf-common.sh"
 
-# Function to display usage instructions
 usage() {
     cat <<EOF
-Usage: ${0##*/} <DIRECTORY> <PATTERN>
-Search for text patterns within files in a specific directory and open results in Vim.
+Usage: ${0##*/} [OPTIONS] [DIRECTORY] [PATTERN]
+Search text inside files and open the selected matches in Vim's quickfix list.
 
 Arguments:
-  DIRECTORY  The directory to start the search in (Required).
-  PATTERN    The text string or regex to search for inside files (Required).
+  DIRECTORY  Directory to search in (default: current directory).
+             If the only argument isn't a directory, it is used as PATTERN.
+  PATTERN    Regex to search for. If omitted, starts in LIVE mode: type and
+             the search re-runs on every keystroke.
 
 Options:
-  -h, --help Show this help message.
+  -H, --hidden     Also search hidden files
+  -I, --no-ignore  Also search files ignored by .gitignore
+  -h, --help       Show this help message.
+
+Uses ripgrep (rg) when installed, otherwise The Silver Searcher (ag).
+Matching is smart-case: case-insensitive unless the pattern has uppercase.
+
+Modes / keys (inside fzf):
+  rg>   live mode: the query is the regex sent to rg
+  fzf>  fuzzy mode: fuzzy-filter the current results
+  CTRL-F  switch to fuzzy mode     CTRL-R  switch to live mode
+  TAB     select                   CTRL-A  select all
+  ENTER   open the selected (or current) matches in Vim's quickfix list
+  CTRL-O  open the current match in the editor at its line
+  ${PREVIEW_KEYS_HELP}
 
 Examples:
-  ${0##*/} ./src "function_name"       # Find a specific function in the src folder
-  ${0##*/} . "ERROR|WARN"              # Search for ERROR or WARN in the current directory
-  ${0##*/} /etc "^root"                # Find lines starting with 'root' in /etc
+  ${0##*/}                            # Live grep in the current directory
+  ${0##*/} ./src                      # Live grep in ./src
+  ${0##*/} "TODO|FIXME"               # Grep cwd, then fuzzy-filter the results
+  ${0##*/} ./src "function_name"      # Find a function in ./src
+  ${0##*/} /etc "^root"               # Lines starting with 'root' in /etc
+  ${0##*/} -H -I . "API_KEY"          # Include hidden and git-ignored files
 EOF
 }
 
-# Handle help flags
-if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    usage
-    exit 0
+# --- Argument parsing ---
+hidden=0 no_ignore=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --preview) preview_file "$2" "$3"; exit 0 ;;
+        -H|--hidden) hidden=1; shift ;;
+        -I|--no-ignore) no_ignore=1; shift ;;
+        --) shift; break ;;
+        -*) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+        *) break ;;
+    esac
+done
+
+if [[ $# -eq 1 && ! -d "$1" ]]; then
+    SEARCH_DIR="."; SEARCH_PATTERN="$1"
+else
+    SEARCH_DIR="${1:-.}"; SEARCH_PATTERN="${2:-}"
 fi
 
-# Ensure both arguments are provided
-if [ "$#" -lt 2 ]; then
-    usage
+if [[ ! -d "$SEARCH_DIR" ]]; then
+    echo "Error: '$SEARCH_DIR' is not a directory." >&2
     exit 1
 fi
 
-SEARCH_DIR="$1"
-SEARCH_PATTERN="$2"
+need fzf
 
-# Validate directory
-if [ ! -d "$SEARCH_DIR" ]; then
-    echo "Error: '$SEARCH_DIR' is not a directory."
+# --- Build the search command (a string, since fzf runs it via a shell) ---
+if command -v rg &>/dev/null; then
+    grep_cmd="rg --column --line-number --no-heading --color=always --smart-case"
+    (( hidden )) && grep_cmd+=" --hidden"
+    (( no_ignore )) && grep_cmd+=" --no-ignore"
+elif command -v ag &>/dev/null; then
+    grep_cmd="ag --nobreak --noheading --column --color --smart-case"
+    (( hidden )) && grep_cmd+=" --hidden"
+    (( no_ignore )) && grep_cmd+=" --unrestricted"
+else
+    echo "Error: neither ripgrep (rg) nor ag is installed." >&2
     exit 1
 fi
+dir_q=$(printf '%q' "$SEARCH_DIR")
+# {q} is quoted by fzf; skip the search for an empty query (would match everything)
+live_cmd="[ -n {q} ] && $grep_cmd -- {q} $dir_q || true"
 
-# 1. ag: Search for the pattern
-#    -t: Only search text files
-#    --nobreak/--noheading: Single line format (file:line:col:text)
-#    --column: Provides character position for Vim
-selections=$(ag -t --nobreak --noheading --column "$SEARCH_PATTERN" "$SEARCH_DIR" | fzf \
-    --multi \
-    --ansi \
-    --delimiter : \
-    --header "TAB: Select | CTRL-A: Select All | ENTER: Open in Quickfix" \
-    --preview 'bat --color=always --highlight-line {2} --style=numbers {1}' \
-    --preview-window 'up,80%,border-left,+{2}+3/3' \
-    --bind "ctrl-down:change-preview-window(up,80%)" \
-    --bind "ctrl-up:change-preview-window(down,80%)" \
-    --bind "ctrl-right:change-preview-window(left,80%)" \
-    --bind "ctrl-left:change-preview-window(right,80%)")
+common=(
+    --multi --ansi
+    --delimiter :
+    --bind "ctrl-a:select-all"
+    --bind "change:reload:sleep 0.1; $live_cmd"
+    --bind "ctrl-f:unbind(change,ctrl-f)+change-prompt(fzf> )+enable-search+clear-query+rebind(ctrl-r)"
+    --bind "ctrl-r:unbind(ctrl-r)+change-prompt(rg> )+disable-search+reload($live_cmd)+rebind(change,ctrl-f)"
+    --bind "ctrl-o:execute(${EDITOR_CMD[*]} +{2} {1})"
+    --header "CTRL-F: fuzzy | CTRL-R: live | TAB: select | CTRL-A: all | ENTER: quickfix | CTRL-O: edit"
+    --preview "\"$SELF\" --preview {1} {2}"
+    --preview-window 'up,80%,border-left,+{2}+3/3,~3'
+    "${FZF_PREVIEW_BINDS[@]}"
+)
 
-# Exit if no selection was made (e.g., user pressed Esc)
-[ -z "$selections" ] && exit 0
+if [[ -n "$SEARCH_PATTERN" ]]; then
+    # Pattern given: search once, start in fuzzy mode (CTRL-R for live)
+    results=$($grep_cmd -- "$SEARCH_PATTERN" "$SEARCH_DIR")
+    if [[ -z "$results" ]]; then
+        echo "No matches for '$SEARCH_PATTERN' in '$SEARCH_DIR'."
+        exit 0
+    fi
+    selections=$(printf '%s\n' "$results" | fzf "${common[@]}" \
+        --prompt 'fzf> ' --bind "start:unbind(change,ctrl-f)")
+else
+    # Live mode: the query is the regex
+    selections=$(: | fzf "${common[@]}" \
+        --prompt 'rg> ' --disabled --bind "start:unbind(ctrl-r)")
+fi
 
-# 2. Open in Vim Quickfix
-# -q: Reads the list from stdin
-# -c: Commands to open the quickfix window and jump to the first result
-vim -q <(echo "$selections") -c "copen | cc 1"
+[[ -z "$selections" ]] && exit 0
+
+# Open in Vim quickfix (file:line:col:text is Vim's default errorformat)
+vim_cmd=vim
+[[ "${EDITOR_CMD[0]##*/}" == *vim* ]] && vim_cmd="${EDITOR_CMD[0]}"
+"$vim_cmd" -q <(printf '%s\n' "$selections") -c "copen | cc 1"

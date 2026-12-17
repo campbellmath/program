@@ -1,37 +1,147 @@
 #!/usr/bin/env bash
+# shellcheck source=_fzf-common.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/_fzf-common.sh"
 
-# Function to display help/usage
 usage() {
-    echo "Usage: $0 [options] [file_path...]"
-    echo ""
-    echo "Options:"
-    echo "  -c <cl_number>       Diff opened files in a specific changelist"
-    echo "  -S <cl_number>       Diff shelved files in a specific changelist"
-    echo "  -c <cl_number> -S    Diff workspace (opened) vs shelved files directly"
-    echo "  -h, --help           Show this help message"
-    echo ""
-    echo "What gets diffed:"
-    echo "  -c (pending)  : workspace (local edits) vs depot head (server original)"
-    echo "  -c (submitted): submitted revision vs previous revision"
-    echo "  -S            : shelved file (server snapshot) vs depot head (server original)"
-    echo "  -c -S         : workspace (local edits) vs shelved file (server snapshot)"
-    echo ""
-    echo "Examples:"
-    echo "  $0                      # Diff all opened files"
-    echo "  $0 path/to/file.cpp     # Diff a specific file"
-    echo "  $0 -c 123456            # Diff opened files in CL 123456"
-    echo "  $0 -S 123456            # Diff shelved files in CL 123456"
-    echo "  $0 -c 123456 -S         # Diff workspace vs shelved in CL 123456"
-    exit 1
+    cat <<EOF
+Usage: ${0##*/} [OPTIONS] [FILE...]
+Show Perforce diffs through delta (or \$PAGER when delta isn't installed).
+
+Options:
+  -c CL        Diff a changelist: opened files (pending) or the submitted change
+  -S [CL]      Diff shelved files of CL against the depot
+  -c CL -S     Diff workspace files against the shelved files of CL
+  -h, --help   Show this help message.
+
+What gets diffed:
+  (no options)   : all opened files, workspace vs depot (have revision)
+  -c (pending)   : files opened in CL, workspace vs depot
+                   (files opened for add/delete are shown against /dev/null)
+  -c (submitted) : the submitted revision vs the previous revision
+  -S             : shelved files (server snapshot) vs depot
+  -c -S          : workspace vs shelved, for every file that is opened *or*
+                   shelved in CL (one-sided files are labelled)
+
+FILE arguments narrow the diff:
+  - no options / -c pending : any p4 file spec (local path, depot path, wildcard)
+  - submitted / -S          : substring match on the depot path
+
+Examples:
+  ${0##*/}                          # Diff all opened files
+  ${0##*/} src/main.cpp             # Diff one opened file
+  ${0##*/} ./src/...                # Diff opened files under ./src
+  ${0##*/} -c 123456                # Diff opened files in pending CL 123456
+  ${0##*/} -c 123456 src/foo.cpp    # ...only src/foo.cpp from that CL
+  ${0##*/} -c 120000                # Diff a submitted CL
+  ${0##*/} -S 123456                # Diff shelved files in CL 123456
+  ${0##*/} -S 123456 foo.cpp        # ...only shelved paths containing 'foo.cpp'
+  ${0##*/} -c 123456 -S             # Workspace vs shelf (did I re-shelve?)
+EOF
 }
 
-# Check if delta is installed
-if ! command -v delta &> /dev/null; then
-    echo "Error: 'delta' is not installed. (https://github.com/dandavison/delta)"
-    exit 1
-fi
+# describe_filter PATTERN...: keep the header of `p4 describe -du` output and
+# only the "==== //path#rev ..." diff blocks whose depot path contains a pattern
+describe_filter() {
+    (( $# == 0 )) && { cat; return; }
+    awk -v pats="$(printf '%s\n' "$@")" '
+        BEGIN { n = split(pats, p, "\n") }
+        /^==== / {
+            keep = 0
+            for (i = 1; i <= n; i++) if (p[i] != "" && index(substr($0, 6), p[i])) keep = 1
+            inblock = 1
+        }
+        !inblock || keep' 
+}
 
-# Parse arguments
+# shelved_files CL: depot paths shelved in CL (handles spaces in paths)
+shelved_files() {
+    p4 describe -S -s "$1" 2>/dev/null |
+        sed -n 's|^\.\.\. \(//.*\)#[^ ]* [a-z/]*$|\1|p'
+}
+
+# diff_opened CL|"" [FILESPEC...]: workspace vs depot for opened files, including
+# adds/deletes (which `p4 diff` silently skips)
+diff_opened() {
+    local cl="$1"; shift
+    local opened_args=()
+    [[ -n "$cl" ]] && opened_args=(-c "$cl")
+
+    local -a edits=()
+    local action depot local_path found=0
+    while IFS=$'\t' read -r action depot local_path; do
+        [[ -z "$depot" ]] && continue
+        found=1
+        case "$action" in
+            add|move/add|branch|import)
+                diff -u --label "/dev/null" /dev/null \
+                    --label "$depot (opened for $action)" "$local_path"
+                ;;
+            delete|move/delete|purge|archive)
+                diff -u --label "$depot (have)" <(p4 print -q "$depot#have" 2>/dev/null) \
+                    --label "/dev/null (opened for $action)" /dev/null
+                ;;
+            *) edits+=("$depot") ;;
+        esac
+    done < <(p4 -ztag -F %depotFile% opened "${opened_args[@]}" "$@" 2>/dev/null |
+             p4 -x - -ztag -F $'%action%\t%depotFile%\t%clientFile%' fstat 2>/dev/null)
+
+    if (( !found )); then
+        echo "No opened files${cl:+ in change $cl}${1:+ matching: $*}." >&2
+        if [[ -n "$cl" && -n "$(shelved_files "$cl")" ]]; then
+            echo "Change $cl has shelved files; try: ${0##*/} -S $cl" >&2
+        fi
+        return 1
+    fi
+    if (( ${#edits[@]} )); then
+        printf '%s\n' "${edits[@]}" | p4 -x - diff -du
+    fi
+}
+
+# diff_workspace_vs_shelf CL: every file opened or shelved in CL
+diff_workspace_vs_shelf() {
+    local cl="$1" depot local_path
+    local -A shelved=() opened=()
+    while IFS= read -r depot; do [[ -n "$depot" ]] && shelved[$depot]=1; done < <(shelved_files "$cl")
+    while IFS= read -r depot; do [[ -n "$depot" ]] && opened[$depot]=1; done \
+        < <(p4 -ztag -F %depotFile% opened -c "$cl" 2>/dev/null)
+
+    if (( ${#shelved[@]} + ${#opened[@]} == 0 )); then
+        echo "Change $cl has no opened or shelved files." >&2
+        return 1
+    fi
+
+    # Map depot -> local path in one call. `p4 where` also works for files that
+    # aren't in the depot yet (e.g. shelved adds after `p4 revert -k`).
+    local -A where=()
+    while IFS=$'\t' read -r depot local_path; do
+        [[ -n "$depot" ]] && where[$depot]="$local_path"   # last mapping wins
+    done < <(printf '%s\n' "${!shelved[@]}" "${!opened[@]}" | sort -u |
+             p4 -x - -ztag -F $'%depotFile%\t%path%' where 2>/dev/null)
+
+    local tmp; tmp=$(mktemp -d "${TMPDIR:-/tmp}/p4diff.XXXXXX")
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" RETURN
+    local n=0
+    while IFS= read -r depot; do
+        [[ -z "$depot" ]] && continue
+        local_path="${where[$depot]}"
+        local left=/dev/null left_label="$depot (not shelved)"
+        local right=/dev/null right_label="${local_path:-$depot} (not in workspace)"
+        if [[ -n "${shelved[$depot]}" ]]; then
+            left="$tmp/$((n++))"
+            p4 print -q "$depot@=$cl" > "$left" 2>/dev/null
+            left_label="$depot (shelved @$cl)"
+        fi
+        if [[ -n "$local_path" && -f "$local_path" ]]; then
+            right="$local_path"
+            right_label="$local_path (workspace)"
+            [[ -z "${opened[$depot]}" ]] && right_label="$local_path (workspace, not opened)"
+        fi
+        diff -u --label "$left_label" "$left" --label "$right_label" "$right"
+    done < <(printf '%s\n' "${!shelved[@]}" "${!opened[@]}" | sort -u)
+}
+
+# --- Argument parsing ---
 CL=""
 SHOW_OPENED=false
 SHOW_SHELVED=false
@@ -39,49 +149,43 @@ FILES=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -h|--help) usage ;;
-        -c) CL="$2"; SHOW_OPENED=true; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        -c)
+            [[ "$2" =~ ^[0-9]+$ ]] || { echo "Error: -c needs a changelist number." >&2; exit 1; }
+            CL="$2"; SHOW_OPENED=true; shift 2 ;;
         -S)
             SHOW_SHELVED=true
-            # -S can take an optional CL arg if not already set by -c
-            if [[ -n "$2" && "$2" =~ ^[0-9]+$ ]]; then
-                CL="$2"; shift 2
-            else
-                shift
-            fi
+            # -S takes an optional CL if not already given via -c
+            if [[ "$2" =~ ^[0-9]+$ ]]; then CL="$2"; shift 2; else shift; fi
             ;;
+        --) shift; FILES+=("$@"); break ;;
+        -*) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
         *) FILES+=("$1"); shift ;;
     esac
 done
 
-# Execute
+need p4
+
+# --- Execute ---
 if [[ "$SHOW_OPENED" == true || "$SHOW_SHELVED" == true ]]; then
     if [[ -z "$CL" ]]; then
-        echo "Error: Missing changelist number."
-        usage
+        echo "Error: Missing changelist number." >&2
+        usage >&2
+        exit 1
     fi
     if [[ "$SHOW_OPENED" == true && "$SHOW_SHELVED" == true ]]; then
-        # Diff workspace files directly against shelved files
-        p4 opened -c "$CL" | awk -F'#' '{print $1}' | while IFS= read -r depot_file; do
-            local_file=$(p4 where "$depot_file" | awk '{print $3}')
-            diff -u \
-                --label "${depot_file} (shelved @${CL})" \
-                <(p4 print -q "${depot_file}@=${CL}" 2>/dev/null) \
-                --label "${local_file} (workspace)" \
-                "$local_file" 2>/dev/null
-        done | delta
+        diff_workspace_vs_shelf "$CL" | show_diff
     elif [[ "$SHOW_OPENED" == true ]]; then
-        status=$(p4 change -o "$CL" | awk '/^Status:/{print $2}')
+        status=$(p4 -ztag -F %Status% change -o "$CL" 2>/dev/null)
+        [[ -z "$status" ]] && { echo "Error: change $CL not found." >&2; exit 1; }
         if [[ "$status" == "submitted" ]]; then
-            p4 describe -du "$CL" | delta
+            p4 describe -du "$CL" | describe_filter "${FILES[@]}" | show_diff
         else
-            { p4 describe -s "$CL"; p4 opened -c "$CL" | awk -F'#' '{print $1}' | xargs p4 diff -du; } | delta
+            { p4 describe -s "$CL"; diff_opened "$CL" "${FILES[@]}"; } | show_diff
         fi
-    elif [[ "$SHOW_SHELVED" == true ]]; then
-        p4 describe -S -du "$CL" | delta
+    else
+        p4 describe -S -du "$CL" | describe_filter "${FILES[@]}" | show_diff
     fi
-elif [[ ${#FILES[@]} -gt 0 ]]; then
-    p4 diff -du "${FILES[@]}" | delta
 else
-    p4 diff -du | delta
+    diff_opened "" "${FILES[@]}" | show_diff
 fi

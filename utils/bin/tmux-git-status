@@ -1,22 +1,79 @@
 #!/usr/bin/env bash
+# Git segment for the tmux status line.
 
-cd "$1" || exit
+usage() {
+    cat <<EOF
+Usage: ${0##*/} [DIRECTORY]
+Print a tmux-formatted git status for DIRECTORY (default: current directory).
+Prints nothing when DIRECTORY is not inside a git work tree.
 
-# Check if it's a git repo
-if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    exit 0
-fi
+Output:
+  ⚡main ↑2 ↓1 ✘ +23 -4 ?3 ≡1
+   │     │  │  │  │   │  │  └ stash entries
+   │     │  │  │  │   │  └ untracked files
+   │     │  │  │  └───┴ lines added / removed vs HEAD (staged + unstaged)
+   │     │  │  └ dirty (✔ when clean)
+   │     └──┴ commits ahead / behind upstream
+   └ branch (➦a1b2c3d when detached)
 
-BRANCH=$(git rev-parse --abbrev-ref HEAD)
-STATUS=$(git diff --shortstat 2> /dev/null)
+Never takes git's index.lock, so it won't clash with your own git commands.
 
-if [ -z "$STATUS" ]; then
-    # CLEAN: ⚡main #[fg=green]✔
-    echo "⚡$BRANCH #[fg=green]✔"
+Options:
+  -h, --help   Show this help message.
+
+Examples:
+  ${0##*/}                       # Status of the current directory
+  ${0##*/} ~/program             # Status of another repository
+  # In ~/.tmux.conf:
+  set -g status-right '#(${0##*/} "#{pane_current_path}")'
+EOF
+}
+
+[[ "$1" == "-h" || "$1" == "--help" ]] && { usage; exit 0; }
+
+cd "${1:-.}" 2>/dev/null || exit 0
+
+# --no-optional-locks: never take index.lock from a background status refresh
+git() { command git --no-optional-locks "$@"; }
+
+# One call gives branch, ahead/behind and the file states
+status=$(git status --porcelain=v2 --branch 2>/dev/null) || exit 0
+
+branch="" oid="" ahead=0 behind=0 changed=0 untracked=0
+while IFS= read -r line; do
+    case "$line" in
+        "# branch.oid "*)  oid="${line#\# branch.oid }" ;;
+        "# branch.head "*) branch="${line#\# branch.head }" ;;
+        "# branch.ab "*)
+            read -r _ _ a b <<< "$line"
+            ahead="${a#+}"; behind="${b#-}" ;;
+        "? "*) untracked=$((untracked + 1)) ;;
+        [12u]" "*) changed=$((changed + 1)) ;;
+    esac
+done <<< "$status"
+
+[[ "$branch" == "(detached)" ]] && branch="➦${oid:0:7}"
+
+out="⚡$branch"
+(( ahead > 0 ))  && out+=" ↑$ahead"
+(( behind > 0 )) && out+=" ↓$behind"
+
+if (( changed == 0 && untracked == 0 )); then
+    out+=" #[fg=green]✔"
 else
-    # DIRTY: ⚡main #[fg=red]✘ #[fg=green]+23 #[fg=red]-4
-    INSERTIONS=$(echo "$STATUS" | sed -E 's/.* ([0-9]+) insertion.*/+\1/' | grep -E "\+[0-9]+" || echo "+0")
-    DELETIONS=$(echo "$STATUS" | sed -E 's/.* ([0-9]+) deletion.*/-\1/' | grep -E "\-[0-9]+" || echo "-0")
-
-    echo "⚡$BRANCH #[fg=red]✘ #[fg=green]$INSERTIONS #[fg=red]$DELETIONS"
+    out+=" #[fg=red]✘"
+    if (( changed > 0 )); then
+        # Compare against HEAD, or the empty tree in a repo with no commits yet
+        base=HEAD
+        [[ "$oid" == "(initial)" ]] && base=$(git hash-object -t tree /dev/null)
+        read -r ins del < <(git diff --numstat "$base" 2>/dev/null |
+            awk '$1 != "-" { a += $1; d += $2 } END { print a + 0, d + 0 }')
+        out+=" #[fg=green]+${ins:-0} #[fg=red]-${del:-0}"
+    fi
+    (( untracked > 0 )) && out+=" #[fg=yellow]?$untracked"
 fi
+
+stashes=$(git rev-list --walk-reflogs --count refs/stash 2>/dev/null)
+(( stashes > 0 )) && out+=" #[fg=cyan]≡$stashes"
+
+echo "$out"

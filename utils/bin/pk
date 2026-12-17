@@ -1,58 +1,163 @@
 #!/usr/bin/env bash
+# shellcheck source=_fzf-common.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/_fzf-common.sh"
 
-# --- 1. Usage / Help ---
 usage() {
     cat <<EOF
-Usage: ${0##*/} [FILTER]
-Interactively select and terminate processes using fzf.
+Usage: ${0##*/} [OPTIONS] [FILTER]
+Interactively select and signal (kill) processes using fzf.
+
+By default selected processes get SIGTERM so they can clean up; any still
+alive after ${PK_GRACE:-2}s are sent SIGKILL.
 
 Arguments:
-  FILTER     Optional initial query to filter the process list.
+  FILTER            Optional initial query to filter the process list.
 
 Options:
-  -h, --help Show this help message.
+  -a, --all         List processes of all users (default: only \$USER)
+  -s, --signal SIG  Send SIG instead of the TERM->KILL default (e.g. HUP, INT, 9)
+  -h, --help        Show this help message.
+
+Keys (inside fzf):
+  TAB               Select / deselect        CTRL-A   Select all
+  ENTER             TERM, then KILL survivors (or -s SIG)
+  CTRL-T            SIGTERM only             CTRL-K   SIGKILL (kill -9)
+  CTRL-H            SIGHUP (reload config)   CTRL-R   Refresh list
+  CTRL-V            Toggle process tree (forest) view
+  ${PREVIEW_KEYS_HELP}
+
+Environment:
+  PK_GRACE          Seconds to wait before escalating TERM to KILL (default 2)
 
 Examples:
-  ${0##*/}           # Open full process list
-  ${0##*/} chrome    # Open list pre-filtered for 'chrome'
+  ${0##*/}                 # Pick from your processes, TERM then KILL
+  ${0##*/} chrome          # Start pre-filtered for 'chrome'
+  ${0##*/} -s HUP nginx    # Send SIGHUP to the selected nginx processes
+  ${0##*/} -a python       # Include other users' processes
+  PK_GRACE=5 ${0##*/}      # Give processes 5s to exit before SIGKILL
 EOF
 }
 
-# Handle help flags
-if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    usage
+# --- Internal: print the process list (called by fzf on reload) ---
+# Hides pk itself and everything it spawned (fzf, ps, this list call).
+list_procs() {
+    local users=(-u "$USER") forest=()
+    [[ "$PK_ALL" == 1 ]] && users=(-e)
+    [[ -f "$PK_STATE/forest" ]] && forest=(--forest)
+    ps "${users[@]}" "${forest[@]}" -o user=,pid=,ppid=,stime=,stat=,pcpu=,pmem=,args= |
+        awk -v root="${PK_PID:-$$}" -v self="$$" '
+            NR == FNR { parent[$1] = $2; next }       # 1st input: pid ppid table
+            {
+                # skip pk itself and all of its descendants
+                hide = ($2 == root || $2 == self)
+                p = $3
+                for (n = 0; !hide && p != "" && p > 1 && n < 64; n++) {
+                    if (p == root || p == self) hide = 1
+                    p = parent[p]
+                }
+                if (!hide) print
+            }' <(ps -eo pid=,ppid=) -
+}
+
+preview_proc() {
+    local pid="$1"
+    if ! ps -p "$pid" &>/dev/null; then
+        echo "Process $pid has exited (CTRL-R to refresh)"
+        return
+    fi
+    ps -p "$pid" -o pid,ppid,user,stat,pcpu,pmem,rss,nlwp,etime,lstart
+    echo
+    ps -p "$pid" -o args= -ww
+    local kids
+    kids=$(ps --ppid "$pid" -o pid=,pcpu=,pmem=,args= 2>/dev/null)
+    if [[ -n "$kids" ]]; then
+        echo; echo "--- children ---"; echo "$kids"
+    fi
+}
+
+# --- Argument parsing ---
+signal=""
+export PK_ALL=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --list) list_procs; exit 0 ;;
+        --preview) preview_proc "$2"; exit 0 ;;
+        --toggle-forest)
+            if [[ -f "$PK_STATE/forest" ]]; then rm -f "$PK_STATE/forest"; else touch "$PK_STATE/forest"; fi
+            exit 0 ;;
+        -a|--all) PK_ALL=1; shift ;;
+        -s|--signal)
+            [[ -z "$2" ]] && { echo "Error: $1 needs a signal name" >&2; exit 1; }
+            signal="${2#SIG}"; shift 2 ;;
+        --) shift; break ;;
+        -*) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+        *) break ;;
+    esac
+done
+filter="$1"
+
+need fzf ps
+if [[ -n "$signal" ]] && ! kill -l "$signal" &>/dev/null; then
+    echo "Error: unknown signal '$signal' (see: kill -l)" >&2
+    exit 1
+fi
+
+PK_STATE=$(mktemp -d "${TMPDIR:-/tmp}/pk.XXXXXX")
+export PK_STATE PK_PID=$$
+trap 'rm -rf "$PK_STATE"' EXIT
+
+# --- Selection ---
+out=$(list_procs | fzf \
+    --multi \
+    --query="$filter" \
+    --header="TAB: select | CTRL-A: all | ENTER: ${signal:-TERM→KILL} | CTRL-T/K/H: TERM/KILL/HUP | CTRL-R: refresh | CTRL-V: tree" \
+    --layout=reverse \
+    --info=inline \
+    --expect=ctrl-t,ctrl-k,ctrl-h \
+    --bind "ctrl-a:select-all" \
+    --bind "ctrl-r:reload(\"$SELF\" --list)" \
+    --bind "ctrl-v:execute-silent(\"$SELF\" --toggle-forest)+reload(\"$SELF\" --list)" \
+    --preview "\"$SELF\" --preview {2}" \
+    --preview-window 'down,12,border-top' \
+    "${FZF_PREVIEW_BINDS[@]}")
+
+key=$(head -n 1 <<< "$out")
+mapfile -t pids < <(tail -n +2 <<< "$out" | awk '{print $2}')
+
+if (( ${#pids[@]} == 0 )); then
+    echo "x No processes selected."
     exit 0
 fi
 
-# --- 2. Main Logic ---
+case "$key" in
+    ctrl-t) signal=TERM ;;
+    ctrl-k) signal=KILL ;;
+    ctrl-h) signal=HUP ;;
+esac
 
-# ps -eo: user, pid, ppid, start_time, command
-# sed 1d: removes the header
-# fzf:
-#   --query: passes the first script argument as the initial search
-#   --preview: uses 'ps' to show detailed info for the PID in column 2 ({2})
-# pids=$(ps -eo user,pid,ppid,start,command | sed 1d | fzf \
-pids=$(ps -fu $USER | sed 1d | fzf \
-    --multi \
-    --query="$1" \
-    --header="[Kill] TAB: Select | CTRL-A: Select All | ENTER: Kill -9" \
-    --layout=reverse \
-    --inline-info \
-    --preview 'ps -p {2} -o user,pid,ppid,start,stat,pcpu,pmem,command --width 100' \
-    --preview-window 'down,4,border-top' \
-    | awk '{print $2}')
+# --- Action ---
+if [[ -n "$signal" ]]; then
+    kill -s "$signal" "${pids[@]}"
+    echo "✅ Sent SIG$signal to PIDs: ${pids[*]}"
+    exit 0
+fi
 
-# --- 3. Action ---
+# Default: graceful TERM, then KILL whatever is still alive after the grace period
+kill -s TERM "${pids[@]}" 2>/dev/null
+grace="${PK_GRACE:-2}"
+for (( i = 0; i < grace * 10; i++ )); do
+    alive=()
+    for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive+=("$p"); done
+    (( ${#alive[@]} == 0 )) && break
+    sleep 0.1
+done
+alive=()
+for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive+=("$p"); done
 
-if [[ -n "$pids" ]]; then
-    # Convert newline-separated PIDs to a space-separated string for display
-    formatted_pids=$(echo "$pids" | tr '\n' ' ')
-
-    # Kill the processes
-    # xargs -r ensures kill isn't called if pids is somehow empty
-    echo "$pids" | xargs -r kill -9
-
-    echo "✅ Terminated PIDs: $formatted_pids"
+if (( ${#alive[@]} )); then
+    kill -s KILL "${alive[@]}" 2>/dev/null
+    echo "✅ Terminated PIDs: ${pids[*]}  (SIGKILL needed for: ${alive[*]})"
 else
-    echo "x No processes selected."
+    echo "✅ Terminated PIDs: ${pids[*]}"
 fi
