@@ -62,12 +62,12 @@ mapfile -t file_array < <(printf '%s\n' "$rows" | fzf \
         --multi \
         --delimiter $'\t' \
         --tabstop 12 \
-        --header "[P4 + ${EDITOR_CMD[0]}] TAB: select | ENTER: edit | CTRL-D: diff | CTRL-F: file | ${PREVIEW_KEYS_HELP}" \
+        --header "[P4 + ${EDITOR_CMD[0]}] TAB: select | ENTER: edit | CTRL-D/F: diff/file | CTRL-Arrows: move | CTRL-/: preview" \
         --bind "ctrl-a:select-all" \
         --bind "ctrl-d:change-preview(\"$SELF\" --preview-diff {3})" \
         --bind "ctrl-f:change-preview(\"$SELF\" --preview {3})" \
         --preview "\"$SELF\" --preview-diff {3}" \
-        --preview-window 'up,80%,border-left' \
+        --preview-window 'up,80%,border-left,wrap' \
         "${FZF_PREVIEW_BINDS[@]}" |
     cut -f3)
 

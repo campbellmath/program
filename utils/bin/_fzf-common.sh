@@ -29,17 +29,29 @@ pick_cmd() {
 BAT=$(pick_cmd bat batcat)
 FD=$(pick_cmd fd fdfind)
 
-# Pager for diffs: delta if available, else $PAGER / less -R
+# Pager for diffs: delta if available, else $PAGER / less -R.
+# Inside an fzf preview ($FZF_PREVIEW_COLUMNS is set), disable paging and fit
+# delta to the exact preview width without truncating wrapped lines.
 show_diff() {
-    if command -v delta &>/dev/null; then delta; else ${PAGER:-less -R}; fi
+    if command -v delta &>/dev/null; then
+        if [[ -n "$FZF_PREVIEW_COLUMNS" ]]; then
+            delta --paging=never --width="$FZF_PREVIEW_COLUMNS" --wrap-max-lines=unlimited
+        else
+            delta
+        fi
+    elif [[ -n "$FZF_PREVIEW_COLUMNS" ]]; then
+        cat
+    else
+        ${PAGER:-less -R}
+    fi
 }
 
 # Common fzf key bindings for moving/toggling the preview window
 FZF_PREVIEW_BINDS=(
-    --bind "ctrl-down:change-preview-window(up,80%)"
-    --bind "ctrl-up:change-preview-window(down,80%)"
-    --bind "ctrl-right:change-preview-window(left,80%)"
-    --bind "ctrl-left:change-preview-window(right,80%)"
+    --bind "ctrl-down:change-preview-window(up,80%,wrap)"
+    --bind "ctrl-up:change-preview-window(down,80%,wrap)"
+    --bind "ctrl-right:change-preview-window(left,80%,wrap)"
+    --bind "ctrl-left:change-preview-window(right,80%,wrap)"
     --bind "ctrl-/:toggle-preview"
 )
 PREVIEW_KEYS_HELP="CTRL-Arrows: move preview | CTRL-/: toggle preview"
@@ -64,10 +76,14 @@ preview_file() {
     info=$(file -b "$target")
     if [[ "${info,,}" == *text* || "${info,,}" == *source* || "${info,,}" == *empty* || "${info,,}" == *json* ]]; then
         if [[ -n "$BAT" ]]; then
+            local bat_opts=(--color=always --style=numbers)
+            if [[ -n "$FZF_PREVIEW_COLUMNS" ]]; then
+                bat_opts+=(--wrap=character --terminal-width="$FZF_PREVIEW_COLUMNS")
+            fi
             if [[ -n "$line" ]]; then
-                "$BAT" --color=always --style=numbers --highlight-line "$line" "$target"
+                "$BAT" "${bat_opts[@]}" --highlight-line "$line" "$target"
             else
-                "$BAT" --color=always --style=numbers --line-range :500 "$target"
+                "$BAT" "${bat_opts[@]}" --line-range :500 "$target"
             fi
         else
             head -n 500 "$target"
