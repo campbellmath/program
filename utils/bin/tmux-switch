@@ -146,7 +146,7 @@ refresh_cache() { [[ -n "$TMUX_SWITCH_CACHE" ]] && snapshot > "$TMUX_SWITCH_CACH
 list_tree() {
     local query="$1" current=""
 
-    local green=$'\033[1;32m' dim=$'\033[2m' cyan=$'\033[36m' reset=$'\033[0m'
+    local green=$'\033[1;32m' yellow=$'\033[1;33m' dim=$'\033[2m' cyan=$'\033[36m' reset=$'\033[0m'
     local name nwin attached widx wname wpanes wactive
 
     # --- Collect all rows ---
@@ -219,6 +219,8 @@ list_tree() {
                 info="($nwin windows"; [[ "$attached" -eq 0 ]] && info+=" - detached"; info+=")"
                 if [[ "$name" == "$current" ]]; then
                     printf '%s\t%s\n' "$name" "${green}${name}  ${info} * current${reset}"
+                elif [[ "$attached" -gt 0 ]]; then
+                    printf '%s\t%s\n' "$name" "${yellow}${name}  ${info} * attached${reset}"
                 else
                     printf '%s\t%s\n' "$name" "${name}  ${dim}${info}${reset}"
                 fi
