@@ -8,7 +8,7 @@ usage() {
     local me="${0##*/}"
     cat <<EOF
 Usage: $me [OPTIONS] [USER] [MAX]
-Browse Perforce changelists with fzf and diff / open them without leaving fzf.
+Browse Perforce changelists with fzf and diff or open them.
 
 Arguments:
   USER               Perforce user (default: \$USER = $USER)
@@ -115,8 +115,7 @@ open_change() {
             while IFS= read -r f; do [[ -f "$f" ]] && printf '%s\n' "$f"; done
     )
     if (( ${#files[@]} == 0 )); then
-        echo "No files of change $cl exist in this workspace."
-        read -rsn1 -p "Press any key..."
+        echo "No files of change $cl exist in this workspace." >&2
         return
     fi
     "${EDITOR_CMD[@]}" "${files[@]}"
@@ -138,8 +137,6 @@ case "$1" in
     --list)    list_changes; exit 0 ;;
     --preview) preview_change "$2"; exit 0 ;;
     --cycle)   cycle_status; exit 0 ;;
-    --diff)    diff_change "$2"; exit 0 ;;
-    --open)    open_change "$2"; exit 0 ;;
 esac
 
 status=pending user="" max="" all=0
@@ -182,19 +179,22 @@ selected=$(list_changes | fzf \
     --header "$(make_header "$status")" \
     --info=inline \
     --no-sort \
-    --bind "enter:execute(\"$SELF\" --diff {2})" \
-    --bind "ctrl-s:execute(\"$P4DIFF\" -S {2})" \
-    --bind "ctrl-w:execute(\"$P4DIFF\" -c {2} -S)" \
-    --bind "ctrl-o:execute(\"$SELF\" --open {2})" \
+    --expect=ctrl-s,ctrl-w,ctrl-o,ctrl-y \
     --bind "ctrl-t:transform(\"$SELF\" --cycle)" \
     --bind "ctrl-r:reload(\"$SELF\" --list)" \
-    --bind "ctrl-y:accept" \
     --preview "\"$SELF\" --preview {2}" \
     --preview-window 'up,80%,border-left,wrap' \
     "${FZF_PREVIEW_BINDS[@]}")
 
 if [[ -n "$selected" ]]; then
-    cl=$(awk '{print $2}' <<< "$selected")
-    summary "$cl" >&2
-    echo "$cl"
+    { IFS= read -r key; IFS= read -r line; } <<< "$selected"
+    cl=$(awk '{print $2}' <<< "$line")
+    [[ -z "$cl" ]] && exit 0
+    case "$key" in
+        ctrl-s) "$P4DIFF" -S "$cl" ;;
+        ctrl-w) "$P4DIFF" -c "$cl" -S ;;
+        ctrl-o) open_change "$cl" ;;
+        ctrl-y) summary "$cl" >&2; echo "$cl" ;;
+        *)      diff_change "$cl" ;;
+    esac
 fi
