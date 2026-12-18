@@ -60,14 +60,35 @@ preview_change() {
     fi
 }
 
+make_header() {
+    local cur="$1" tabs="" s
+    local dim=$'\033[2m' reset=$'\033[0m' color
+    case "$cur" in
+        pending)   color=$'\033[1;33m' ;;
+        shelved)   color=$'\033[1;36m' ;;
+        submitted) color=$'\033[1;32m' ;;
+    esac
+    for s in "${STATUSES[@]}"; do
+        if [[ "$s" == "$cur" ]]; then
+            tabs+="${color}[${s^^}]${reset} "
+        else
+            tabs+="${dim}${s}${reset} "
+        fi
+    done
+    printf '%s| %s | ENTER: diff | C-S: shelf | C-W: ws/shelf | C-O: open | C-T: status | C-Y: CL' \
+        "$tabs" "${P4C_WHO:-$USER}"
+}
+
 cycle_status() {
     local cur i next
     cur=$(state)
     for i in "${!STATUSES[@]}"; do
         [[ "${STATUSES[$i]}" == "$cur" ]] && next="${STATUSES[$(( (i + 1) % ${#STATUSES[@]} ))]}"
     done
-    echo "${next:-pending}" > "$P4C_STATE/status"
-    echo "change-prompt(${next:-pending}> )+reload(\"$SELF\" --list)+first"
+    next="${next:-pending}"
+    echo "$next" > "$P4C_STATE/status"
+    printf 'change-prompt([%s]> )+change-header(%s)+reload("%s" --list)+first\n' \
+        "${next^^}" "$(make_header "$next")" "$SELF"
 }
 
 # Default diff for ENTER
@@ -150,14 +171,15 @@ need p4 fzf
 P4C_STATE=$(mktemp -d "${TMPDIR:-/tmp}/p4changes.XXXXXX")
 trap 'rm -rf "$P4C_STATE"' EXIT
 echo "$status" > "$P4C_STATE/status"
-export P4C_STATE P4C_USER="${user:-$USER}" P4C_MAX="${max:-20}" P4C_ALL="$all"
+who="${user:-$USER}"; (( all )) && who="all users"
+export P4C_STATE P4C_USER="${user:-$USER}" P4C_MAX="${max:-20}" P4C_ALL="$all" P4C_WHO="$who"
 
-who="$P4C_USER"; (( all )) && who="all users"
 echo "Fetching last $P4C_MAX $status changes for $who..." >&2
 
 selected=$(list_changes | fzf \
-    --prompt "$status> " \
-    --header "User: $who | ENTER: diff | CTRL-S: shelf | CTRL-W: ws vs shelf | CTRL-O: open | CTRL-T: status | CTRL-Y: print CL" \
+    --ansi \
+    --prompt "[${status^^}]> " \
+    --header "$(make_header "$status")" \
     --info=inline \
     --no-sort \
     --bind "enter:execute(\"$SELF\" --diff {2})" \
@@ -168,7 +190,7 @@ selected=$(list_changes | fzf \
     --bind "ctrl-r:reload(\"$SELF\" --list)" \
     --bind "ctrl-y:accept" \
     --preview "\"$SELF\" --preview {2}" \
-    --preview-window 'up,80%,border-left' \
+    --preview-window 'up,80%,border-left,wrap' \
     "${FZF_PREVIEW_BINDS[@]}")
 
 if [[ -n "$selected" ]]; then
